@@ -14,6 +14,8 @@
 
 #include <drivers/behavior.h>
 #include <zmk/behavior.h>
+#include <zmk/endpoints.h>
+#include <zmk/hid.h>
 #include <zmk/keymap.h>
 #include <zmk/sensors.h>
 #include <zmk/behavior_queue.h>
@@ -22,6 +24,8 @@
 #include <zmk/behaviors/runtime_sensor_rotate.h>
 
 #include <string.h>
+
+#define RSR_ZOOM_MOD_RELEASE_DELAY_MS 250U
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
@@ -41,6 +45,27 @@ struct behavior_runtime_sensor_rotate_data {
 };
 
 static struct behavior_runtime_sensor_rotate_data global_data = {};
+
+static zmk_mod_flags_t rsr_zoom_held_mod = 0;
+
+static void rsr_zoom_mod_release_work_handler(struct k_work *work) {
+    ARG_UNUSED(work);
+    if (rsr_zoom_held_mod != 0) {
+        zmk_hid_unregister_mods(rsr_zoom_held_mod);
+        zmk_endpoints_send_report(HID_USAGE_KEY);
+        rsr_zoom_held_mod = 0;
+    }
+}
+
+static K_WORK_DELAYABLE_DEFINE(rsr_zoom_mod_release_work, rsr_zoom_mod_release_work_handler);
+
+static bool is_mouse_scroll_behavior_name(const char *name) {
+    if (name == NULL) {
+        return false;
+    }
+    return strstr(name, "msc") != NULL || strstr(name, "mouse_scroll") != NULL ||
+           strstr(name, "Mouse Scroll") != NULL;
+}
 
 #if ZMK_KEYMAP_HAS_SENSORS
 
@@ -367,6 +392,25 @@ static int behavior_runtime_sensor_rotate_process(struct zmk_behavior_binding *b
 #if IS_ENABLED(CONFIG_ZMK_SPLIT)
     event.source = ZMK_POSITION_STATE_CHANGE_SOURCE_LOCAL;
 #endif
+
+    // If a mouse_scroll binding carries modifier flags in param2 (e.g. Cmd/Opt/Ctrl
+    // for Figma/Illustrator smooth wheel zoom), hold the modifier across continuous
+    // encoder ticks with a 250ms auto-release and clear param2 before queuing.
+    if (triggered_binding.param2 != 0 && is_mouse_scroll_behavior_name(triggered_binding.behavior_dev)) {
+        zmk_mod_flags_t mod = (zmk_mod_flags_t)(triggered_binding.param2 & 0xFFU);
+        triggered_binding.param2 = 0;
+        if (mod != 0) {
+            if (rsr_zoom_held_mod != mod) {
+                if (rsr_zoom_held_mod != 0) {
+                    zmk_hid_unregister_mods(rsr_zoom_held_mod);
+                }
+                zmk_hid_register_mods(mod);
+                zmk_endpoints_send_report(HID_USAGE_KEY);
+                rsr_zoom_held_mod = mod;
+            }
+            k_work_reschedule(&rsr_zoom_mod_release_work, K_MSEC(RSR_ZOOM_MOD_RELEASE_DELAY_MS));
+        }
+    }
 
     if (triggers < 0) {
         triggers = -triggers;
